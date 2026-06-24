@@ -30,3 +30,12 @@ features:
   # (Rules Discovery), and a multi-route feature API. See
   # docs/extensions/sample-health-insurance-review.md.
   - path: feature-platform/sample-health-insurance-review
+  # Document Narrative Analysis: postSummarization pipeline hook that generates
+  # rich per-page + document-level Markdown narratives as document artifacts
+  # (review + search/RAG). Reimplemented MIT-0 from IDP-v2 concepts.
+  - path: feature-platform/document-narrative
+  # Vision OCR Correction: postOcr pipeline hook that corrects each page's OCR
+  # text against the page image with a vision LLM (Bedrock Converse) and
+  # rewrites result.json so downstream classification/extraction consume the
+  # corrected text. Engine-agnostic. Reimplemented MIT-0 from IDP-v2 concepts.
+  - path: feature-platform/ocr-vision-correction

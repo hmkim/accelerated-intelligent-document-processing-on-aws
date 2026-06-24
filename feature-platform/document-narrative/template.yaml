@@ -1,0 +1,245 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  document-narrative v<FEATURE_VERSION_TOKEN> — IDP Accelerator feature that
+  generates rich per-page and document-level Markdown narratives after the
+  host SummarizationStep (postSummarization pipeline hook), storing them as
+  document artifacts for review and downstream search/RAG. Deploys into the
+  same AWS account as the main IDP stack (MainStackName). Reimplemented MIT-0
+  from IDP-v2 concepts; no Amazon Software License source copied.
+
+Parameters:
+
+  MainStackName:
+    Type: String
+    Description: Name of the parent IDP Accelerator stack (for Fn::ImportValue).
+
+  FeatureId:
+    Type: String
+    Default: document-narrative
+
+  FeatureDisplayName:
+    Type: String
+    Default: "Document Narrative Analysis"
+
+  FeatureBucket:
+    Type: String
+    Description: S3 bucket holding this version's artifacts (host artifacts bucket
+      for OSS). Pre-filled by the host's getFeatureLaunchUrl.
+
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR]
+
+  # Bedrock models (Seoul/ap-northeast-2 cross-region inference profiles).
+  DocumentNarrativeModelId:
+    Type: String
+    Default: global.anthropic.claude-sonnet-4-6
+    Description: Model for the document-level narrative.
+
+  PageNarrativeModelId:
+    Type: String
+    Default: global.anthropic.claude-haiku-4-5-20251001-v1:0
+    Description: Model for per-page narratives.
+
+  MaxPageNarratives:
+    Type: String
+    Default: "0"
+    Description: Max pages to render per-page narratives for (cost guard; 0 = all).
+
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    Description: Optional IAM permissions boundary ARN applied to created roles.
+
+Conditions:
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 256
+    Tracing: Active
+    Architectures: [arm64]
+
+Resources:
+
+  ###########################################################################
+  # Pipeline hook: invoked by the host pipeline-hooks dispatcher at
+  # postSummarization. The dispatcher's IAM policy only allows invoking
+  # Lambdas tagged `idp:feature-id` — the Tags below are REQUIRED. Registered
+  # with the host by the ui-deployer custom resource (registerFeatureHooks).
+  ###########################################################################
+  NarrativeHookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: hook/
+      Handler: handler.lambda_handler
+      # Narrative generation makes one Bedrock call per page + one for the
+      # document; allow generous time/memory for multi-page documents.
+      Timeout: 900
+      MemorySize: 1024
+      Tags:
+        'idp:feature-id': !Ref FeatureId
+      Environment:
+        Variables:
+          LOG_LEVEL: !Ref LogLevel
+          # Hook payload carries the document as a compressed reference into the
+          # Working bucket; per-page OCR/parsed text + narrative artifacts live
+          # in the Output bucket.
+          WORKING_BUCKET: { 'Fn::ImportValue': !Sub '${MainStackName}-WorkingBucketName' }
+          OUTPUT_BUCKET: { 'Fn::ImportValue': !Sub '${MainStackName}-OutputBucketName' }
+          DOCUMENT_NARRATIVE_MODEL_ID: !Ref DocumentNarrativeModelId
+          PAGE_NARRATIVE_MODEL_ID: !Ref PageNarrativeModelId
+          MAX_PAGE_NARRATIVES: !Ref MaxPageNarratives
+      Policies:
+        - Statement:
+            # Read compressed document state (Working) + per-page OCR/parsed
+            # text (Output). GetObject only — never list.
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}/*'
+                  - Bucket: { 'Fn::ImportValue': !Sub '${MainStackName}-WorkingBucketName' }
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}/*'
+                  - Bucket: { 'Fn::ImportValue': !Sub '${MainStackName}-OutputBucketName' }
+            # Write narrative artifacts (page-XXXX.md, document.md, narrative.json)
+            # under <input_key>/narrative/ in the Output bucket.
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource:
+                - !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}/*'
+                  - Bucket: { 'Fn::ImportValue': !Sub '${MainStackName}-OutputBucketName' }
+            # Working/Output buckets are encrypted with the main stack's
+            # customer-managed KMS key; S3 requires Decrypt for reads and
+            # GenerateDataKey for SSE-KMS writes.
+            - Effect: Allow
+              Action:
+                - kms:Decrypt
+                - kms:GenerateDataKey
+                - kms:DescribeKey
+              Resource:
+                'Fn::ImportValue': !Sub '${MainStackName}-CustomerManagedEncryptionKeyArn'
+            # Bedrock Converse for narrative generation. Cross-region inference
+            # profiles (global.*) fan out to foundation models in multiple
+            # regions, so allow both the profile and foundation-model ARNs.
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:bedrock:*::foundation-model/*'
+                - !Sub 'arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*'
+
+  NarrativeHookFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${NarrativeHookFunction}'
+      RetentionInDays: 30
+
+  UiDeployerFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${UiDeployerFunction}'
+      RetentionInDays: 30
+
+  ###########################################################################
+  # UI deployer: copies the UMD bundle into the host WebUIBucket, registers
+  # the feature, and registers the postSummarization pipeline hook via the
+  # host's IAM-auth AppSync mutations. (No config preset for this feature.)
+  ###########################################################################
+  UiDeployerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: !Sub "lambda.${AWS::URLSuffix}" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      Tags:
+        - Key: 'idp:feature-id'
+          Value: !Ref FeatureId
+      Policies:
+        - PolicyName: ReadFeatureBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${FeatureBucket}/<FEATURE_ARTIFACT_PREFIX_TOKEN>/*'
+        - PolicyName: WriteWebUIBucketPrefix
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                  - s3:DeleteObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${Bucket}/features/${FeatureId}/*'
+                  - Bucket: { 'Fn::ImportValue': !Sub '${MainStackName}-WebUIBucketName' }
+        - PolicyName: InvokeAppSync
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: appsync:GraphQL
+                Resource:
+                  - !Sub
+                    - '${ApiArn}/types/Mutation/fields/registerFeature'
+                    - ApiArn: { 'Fn::ImportValue': !Sub '${MainStackName}-AppSyncApiArn' }
+                  - !Sub
+                    - '${ApiArn}/types/Mutation/fields/unregisterFeature'
+                    - ApiArn: { 'Fn::ImportValue': !Sub '${MainStackName}-AppSyncApiArn' }
+                  - !Sub
+                    - '${ApiArn}/types/Mutation/fields/registerFeatureHooks'
+                    - ApiArn: { 'Fn::ImportValue': !Sub '${MainStackName}-AppSyncApiArn' }
+                  - !Sub
+                    - '${ApiArn}/types/Mutation/fields/unregisterFeatureHooks'
+                    - ApiArn: { 'Fn::ImportValue': !Sub '${MainStackName}-AppSyncApiArn' }
+
+  UiDeployerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ui-deployer/
+      Handler: handler.lambda_handler
+      Role: !GetAtt UiDeployerRole.Arn
+      Environment:
+        Variables:
+          FEATURE_ID: !Ref FeatureId
+          FEATURE_DISPLAY_NAME: !Ref FeatureDisplayName
+          FEATURE_VERSION: '<FEATURE_VERSION_TOKEN>'
+          MAIN_STACK_NAME: !Ref MainStackName
+          WEBUI_BUCKET: { 'Fn::ImportValue': !Sub '${MainStackName}-WebUIBucketName' }
+          FEATURE_BUCKET: !Ref FeatureBucket
+          FEATURE_ARTIFACT_PREFIX: '<FEATURE_ARTIFACT_PREFIX_TOKEN>'
+          APPSYNC_API_URL: { 'Fn::ImportValue': !Sub '${MainStackName}-AppSyncApiUrl' }
+          # Registered with the host so its dispatcher invokes our hook at
+          # postSummarization (see feature.yaml -> pipelineHooks).
+          HOOK_FUNCTION_ARN: !GetAtt NarrativeHookFunction.Arn
+          LOG_LEVEL: !Ref LogLevel
+
+  RegisterFeatureResource:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt UiDeployerFunction.Arn
+      # FeatureVersion changes between releases — including it ensures CFN
+      # re-runs the custom resource on update. Substituted at publish time.
+      FeatureVersion: '<FEATURE_VERSION_TOKEN>'
+      FeatureDisplayName: !Ref FeatureDisplayName
+
+Outputs:
+  NarrativeHookFunctionArn:
+    Value: !GetAtt NarrativeHookFunction.Arn
+  InstalledVersion:
+    Value: '<FEATURE_VERSION_TOKEN>'

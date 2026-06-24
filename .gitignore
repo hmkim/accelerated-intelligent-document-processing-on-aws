@@ -93,3 +93,10 @@ feature-platform/**/dist/
 # bundled OSS features + config_library/marketplace-catalog.yaml). Never
 # hand-edited or committed; marketplace-catalog.yaml is the checked-in source.
 config_library/catalog.json
+
+# Agent/tool session state (kiro-cli / .omc)
+.omc/
+
+# Python test cache (compiled .pyc already covered by __pycache__ above)
+.pytest_cache/
+*.pyc

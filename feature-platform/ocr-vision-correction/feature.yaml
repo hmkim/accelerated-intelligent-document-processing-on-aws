@@ -1,0 +1,43 @@
+# Feature manifest — ocr-vision-correction
+# Reimplemented (MIT-0) from IDP-v2 Vision-correction concept (segment-analyzer
+# image_analyzer). No Amazon Software License source copied.
+
+featureId: ocr-vision-correction
+displayName: "Vision OCR Correction"
+version: 0.1.0
+description: |
+  Post-OCR correction using a vision LLM. For each page, sends the page image
+  plus the current OCR text to Claude Sonnet 4.6 (Bedrock Converse) and rewrites
+  the parsed OCR text (result.json) as corrected GitHub-flavored Markdown —
+  fixing OCR errors, reconstructing tables, and preserving values/units/IDs
+  verbatim. Downstream classification/extraction then consume the corrected
+  text. Engine-agnostic (works over Textract or, later, PaddleOCR output).
+
+template:
+  path: template.yaml
+  requiresMainStackName: true
+
+ui:
+  bundlePath: feature-ui/dist/ui-bundle.js
+  buildCommand: "cd feature-ui && npm ci && npm run build"
+
+docsUrl: extensions/ocr-vision-correction
+
+# Runs after the host OCRStep, before Classification — so corrected text flows
+# downstream. hookPoint -> logical Lambda resource in template.yaml.
+pipelineHooks:
+  postOcr: VisionCorrectionHookFunction
+
+defaultParameters:
+  LogLevel: INFO
+  # Seoul (ap-northeast-2) cross-region inference profile (vision-capable).
+  VisionModelId: "global.anthropic.claude-sonnet-4-6"
+  # 0 = correct all pages; >0 caps pages per document (cost guard).
+  MaxPages: "0"
+  # "true": overwrite result.json with corrected text (downstream uses it).
+  # "false": shadow mode — write audit copies only, do not mutate OCR output.
+  OverwriteOcr: "true"
+
+capabilities:
+  - reads-documents
+  - registers-pipeline-hooks

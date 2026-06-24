@@ -1,0 +1,43 @@
+# Feature manifest — document-narrative
+# Reimplemented (MIT-0) from IDP-v2 page-description / document-summarizer concepts.
+# Schema ref: feature-platform/feature-template/feature.yaml + Feature SDK.
+
+featureId: document-narrative
+displayName: "Document Narrative Analysis"
+version: 0.1.0
+description: |
+  Generates rich, human-readable Markdown narratives for processed documents:
+  (1) a per-page narrative — a faithful reconstruction of the page (tables kept
+  as Markdown, values/units/IDs verbatim) plus Key Information and reviewer
+  Notes; and (2) a consolidated document-level narrative summary. Runs as a
+  post-summarization pipeline hook and stores narratives as document artifacts
+  for human review and downstream search/RAG. After the Vision-OCR-correction
+  feature (P2) lands, narratives automatically benefit from corrected OCR.
+
+template:
+  path: template.yaml
+  requiresMainStackName: true
+
+ui:
+  bundlePath: feature-ui/dist/ui-bundle.js
+  buildCommand: "cd feature-ui && npm ci && npm run build"
+
+docsUrl: extensions/document-narrative
+
+# Runs after the host SummarizationStep completes for each document.
+# hookPoint -> logical Lambda resource name declared in template.yaml.
+pipelineHooks:
+  postSummarization: NarrativeHookFunction
+
+defaultParameters:
+  LogLevel: INFO
+  # Seoul (ap-northeast-2): use cross-region inference profiles (confirmed available).
+  DocumentNarrativeModelId: "global.anthropic.claude-sonnet-4-6"
+  PageNarrativeModelId: "global.anthropic.claude-haiku-4-5-20251001-v1:0"
+  # Max pages to render page-level narratives for (cost guard; 0 = all).
+  MaxPageNarratives: "0"
+
+capabilities:
+  - reads-documents
+  - registers-pipeline-hooks
+  - custom-api
